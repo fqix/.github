@@ -3,7 +3,8 @@
 #
 #   /lgtm, /lgtm cancel        add or remove the "lgtm" label (reviewed), and
 #                              approve the pull request as github-actions or
-#                              dismiss that approval
+#                              dismiss that approval; /lgtm also removes the
+#                              commenter's pending review request
 #   /approve, /approve cancel  add or remove the "approved" label
 #
 # Once a pull request has both labels, the run that added the second one waits
@@ -162,6 +163,10 @@ jobs:
           if [ "$label" = lgtm ]; then
             gh api "repos/$GH_REPO/pulls/$PR/reviews" -f event=APPROVE -f body="LGTM from $COMMENTER (/lgtm)" >/dev/null ||
               echo "::warning::could not approve the pull request as github-actions"
+            # The commenter has reviewed: drop their pending review request
+            # (CODEOWNERS asks for one), which the bot's approval does not clear.
+            gh api -X DELETE "repos/$GH_REPO/pulls/$PR/requested_reviewers" -f "reviewers[]=$COMMENTER" >/dev/null ||
+              echo "::warning::could not remove the review request of $COMMENTER"
           fi
           for l in lgtm approved; do
             if ! printf '%s\n' "$have" | grep -qx "$l"; then
