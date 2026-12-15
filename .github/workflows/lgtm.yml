@@ -1,11 +1,15 @@
-# Reusable workflow: Prow-style pull request commands for maintainers, as the
-# first line of a comment:
+# Reusable workflow: Prow-style pull request commands for maintainers, each on
+# a line of its own in a comment (other lines are ignored, so a review can come
+# first; one comment may hold several commands, run in order):
 #
 #   /lgtm, /lgtm cancel        add or remove the "lgtm" label (reviewed), and
 #                              approve the pull request as github-actions or
 #                              dismiss that approval; /lgtm also removes the
 #                              commenter's pending review request
 #   /approve, /approve cancel  add or remove the "approved" label
+#
+# The comment gets 👀 when a command starts, then 👍 once it is done (labels
+# changed, or the pull request merged) or 😕 when it failed.
 #
 # Once a pull request has both labels, the run that added the second one waits
 # for its checks and merges it with a merge commit (the repository's default
@@ -94,12 +98,42 @@ jobs:
           fi
           dismiss_lgtm "New commits since the review"
 
-  command:
+  # Every comment that mentions a command starts this job; only one that has a
+  # command on a line of its own goes on to `command`, whose concurrency group
+  # would otherwise let any such comment cancel a merge that waits for checks.
+  parse:
     if: >-
       github.event_name == 'issue_comment' &&
       github.event.issue.pull_request &&
-      (startsWith(github.event.comment.body, '/lgtm') || startsWith(github.event.comment.body, '/approve')) &&
+      (contains(github.event.comment.body, '/lgtm') || contains(github.event.comment.body, '/approve')) &&
       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+    permissions: {}
+    runs-on: ubuntu-latest
+    outputs:
+      cmds: ${{ steps.parse.outputs.cmds }}
+    steps:
+      - name: Find the commands
+        id: parse
+        env:
+          BODY: ${{ github.event.comment.body }}
+        run: |
+          cmds=$(printf '%s\n' "$BODY" | tr -d '\r' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' |
+            tr '[:upper:]' '[:lower:]' | grep -E '^/(lgtm|approve)( |$)' || true)
+          if [ -z "$cmds" ]; then
+            echo "⏩ no command in this comment"
+            exit 0
+          fi
+          printf '%s\n' "$cmds"
+          # Only the matched lines go into the output, so the delimiter cannot appear in it.
+          {
+            echo "cmds<<EOF_CMDS"
+            printf '%s\n' "$cmds"
+            echo "EOF_CMDS"
+          } >> "$GITHUB_OUTPUT"
+
+  command:
+    needs: parse
+    if: needs.parse.outputs.cmds != ''
     # At the job, not the workflow: every comment starts this workflow, and only
     # a command may cancel a run that is waiting.
     concurrency:
@@ -116,7 +150,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       PR: ${{ github.event.issue.number }}
       COMMENTER: ${{ github.event.comment.user.login }}
-      BODY: ${{ github.event.comment.body }}
+      CMDS: ${{ needs.parse.outputs.cmds }}
       COMMENT_ID: ${{ github.event.comment.id }}
     steps:
       - name: Label and wait for the checks
@@ -124,22 +158,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          cmds=$(printf '%s\n' "$CMDS" | sed '/^$/d')
+          id=$(gh api "repos/$GH_REPO/issues/comments/$COMMENT_ID/reactions" -f content=eyes --jq .id || true)
+          echo "eyes=$id" >> "$GITHUB_OUTPUT"
+
           # author_association says COLLABORATOR for read-only collaborators too.
           perm=$(gh api "repos/$GH_REPO/collaborators/$COMMENTER/permission" --jq .permission)
           case "$perm" in
             admin | write) ;;
             *) echo "::error::$COMMENTER has $perm permission, commands need write"; exit 1 ;;
           esac
-
-          cmd=$(printf '%s\n' "$BODY" | head -n 1 | tr -d '\r' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' | tr '[:upper:]' '[:lower:]')
-          case "$cmd" in
-            /lgtm) label=lgtm add=1 ;;
-            "/lgtm cancel") label=lgtm add= ;;
-            /approve) label=approved add=1 ;;
-            "/approve cancel") label=approved add= ;;
-            *) echo "::error::unknown command \"$cmd\", use /lgtm, /approve or either with cancel"; exit 1 ;;
-          esac
-          gh api "repos/$GH_REPO/issues/comments/$COMMENT_ID/reactions" -f content=eyes >/dev/null || true
+          # Check every line before acting on any, so a typo does not run half a comment.
+          while IFS= read -r cmd; do
+            case "$cmd" in
+              /lgtm | "/lgtm cancel" | /approve | "/approve cancel") ;;
+              *) echo "::error::unknown command \"$cmd\", use /lgtm, /approve or either with cancel"; exit 1 ;;
+            esac
+          done <<< "$cmds"
 
           labels() { gh pr view "$PR" --json labels --jq '.labels[].name'; }
           dismiss_lgtm() {
@@ -150,27 +185,40 @@ jobs:
                   echo "::warning::could not dismiss review $id"
               done
           }
-          if [ -z "$add" ]; then
-            if labels | grep -qx "$label"; then gh api -X DELETE "repos/$GH_REPO/issues/$PR/labels/$label" >/dev/null; fi
-            if [ "$label" = lgtm ]; then dismiss_lgtm "/lgtm cancel from $COMMENTER"; fi
-            echo "⏩ removed $label"
-            exit 0
-          fi
           gh label create lgtm --color 0e8a16 --description "Reviewed: /lgtm" >/dev/null 2>&1 || true
           gh label create approved --color 1d76db --description "Approved to merge: /approve" >/dev/null 2>&1 || true
-          # The answer lists every label the pull request now has.
-          have=$(gh api "repos/$GH_REPO/issues/$PR/labels" -f "labels[]=$label" --jq '.[].name')
-          if [ "$label" = lgtm ]; then
-            gh api "repos/$GH_REPO/pulls/$PR/reviews" -f event=APPROVE -f body="LGTM from $COMMENTER (/lgtm)" >/dev/null ||
-              echo "::warning::could not approve the pull request as github-actions"
-            # The commenter has reviewed: drop their pending review request
-            # (CODEOWNERS asks for one), which the bot's approval does not clear.
-            gh api -X DELETE "repos/$GH_REPO/pulls/$PR/requested_reviewers" -f "reviewers[]=$COMMENTER" >/dev/null ||
-              echo "::warning::could not remove the review request of $COMMENTER"
-          fi
+          while IFS= read -r cmd; do
+            case "$cmd" in
+              /lgtm*) label=lgtm ;;
+              *) label=approved ;;
+            esac
+            if [ "${cmd% cancel}" != "$cmd" ]; then
+              if labels | grep -qx "$label"; then gh api -X DELETE "repos/$GH_REPO/issues/$PR/labels/$label" >/dev/null; fi
+              if [ "$label" = lgtm ]; then dismiss_lgtm "/lgtm cancel from $COMMENTER"; fi
+              echo "⏩ removed $label"
+              continue
+            fi
+            # Adding a label it already has records no event, and the merge goes by the
+            # time lgtm was labeled: take it off first, for a push that could not.
+            if [ "$label" = lgtm ] && labels | grep -qx lgtm; then
+              gh api -X DELETE "repos/$GH_REPO/issues/$PR/labels/lgtm" >/dev/null
+            fi
+            gh api "repos/$GH_REPO/issues/$PR/labels" -f "labels[]=$label" >/dev/null
+            if [ "$label" = lgtm ]; then
+              gh api "repos/$GH_REPO/pulls/$PR/reviews" -f event=APPROVE -f body="LGTM from $COMMENTER (/lgtm)" >/dev/null ||
+                echo "::warning::could not approve the pull request as github-actions"
+              # The commenter has reviewed: drop their pending review request
+              # (CODEOWNERS asks for one), which the bot's approval does not clear.
+              gh api -X DELETE "repos/$GH_REPO/pulls/$PR/requested_reviewers" -f "reviewers[]=$COMMENTER" >/dev/null ||
+                echo "::warning::could not remove the review request of $COMMENTER"
+            fi
+            echo "⏩ added $label"
+          done <<< "$cmds"
+
+          have=$(labels)
           for l in lgtm approved; do
             if ! printf '%s\n' "$have" | grep -qx "$l"; then
-              echo "⏩ added $label, merging waits for $l"
+              echo "⏩ merging waits for $l"
               exit 0
             fi
           done
@@ -235,9 +283,32 @@ jobs:
           gh pr merge "$PR" --merge --match-head-commit "$SHA"
           echo "✅ merged $SHA"
 
+      # 👀 becomes 👍 or 😕, so that the comment itself shows how it went.
+      - name: Report the result
+        if: success() && steps.wait.outputs.eyes != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EYES: ${{ steps.wait.outputs.eyes }}
+        run: |
+          gh api "repos/$GH_REPO/issues/comments/$COMMENT_ID/reactions" -f content=+1 >/dev/null
+          gh api -X DELETE "repos/$GH_REPO/issues/comments/$COMMENT_ID/reactions/$EYES" >/dev/null || true
+
       - name: Report the failure
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
+          EYES: ${{ steps.wait.outputs.eyes }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: gh pr comment "$PR" --body "❌ The command did not merge this pull request, see $RUN"
+        run: |
+          gh api "repos/$GH_REPO/issues/comments/$COMMENT_ID/reactions" -f content=confused >/dev/null || true
+          if [ -n "$EYES" ]; then
+            gh api -X DELETE "repos/$GH_REPO/issues/comments/$COMMENT_ID/reactions/$EYES" >/dev/null || true
+          fi
+          gh pr comment "$PR" --body "❌ The command failed, see $RUN"
+
+      - name: Clear the reaction of a cancelled run
+        if: cancelled() && steps.wait.outputs.eyes != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EYES: ${{ steps.wait.outputs.eyes }}
+        run: gh api -X DELETE "repos/$GH_REPO/issues/comments/$COMMENT_ID/reactions/$EYES" >/dev/null || true
