@@ -7,10 +7,11 @@
 #   /approve, /approve cancel  add or remove the "approved" label
 #
 # Once a pull request has both labels, the run that added the second one waits
-# for its checks and rebase-merges it, but only if lgtm was given after the head
-# commit was pushed: a stale lgtm is removed instead. A new push also removes it
-# and dismisses the approval right away where the token may (not for forks and
-# Dependabot, whose pull_request runs get a read-only token;
+# for its checks and merges it with a merge commit (the repository's default
+# message), but only if lgtm was given after the head commit was pushed: a stale
+# lgtm is removed instead. A new push also removes it and dismisses the approval
+# right away where the token may (not for forks and Dependabot, whose
+# pull_request runs get a read-only token;
 # pull_request_target, which would not have that limit, is disabled by default
 # on public repositories).
 #
@@ -52,7 +53,7 @@ on:
   workflow_call:
     secrets:
       MERGE_TOKEN:
-        description: Fine-grained token that rebase-merges the pull request
+        description: Fine-grained token that merges the pull request
         required: false
 
 jobs:
@@ -226,7 +227,7 @@ jobs:
             exit 1
           fi
           # Fails if the branch moved since the checks were watched.
-          gh pr merge "$PR" --rebase --match-head-commit "$SHA"
+          gh pr merge "$PR" --merge --match-head-commit "$SHA"
           echo "✅ merged $SHA"
 
       - name: Report the failure
