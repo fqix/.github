@@ -16,9 +16,7 @@
 # message), but only if lgtm was given after the head commit was pushed: a stale
 # lgtm is removed instead. A new push also removes it and dismisses the approval
 # right away where the token may (not for forks and Dependabot, whose
-# pull_request runs get a read-only token;
-# pull_request_target, which would not have that limit, is disabled by default
-# on public repositories).
+# pull_request runs get a read-only token).
 #
 # The merge uses the MERGE_TOKEN secret (a fine-grained token with Contents,
 # Pull requests and Workflows read/write on the calling repository; without
@@ -33,7 +31,8 @@
 #
 # A repository uses it with this .github/workflows/lgtm.yml. The triggers and
 # the permissions belong to the caller: a called workflow sees the caller's
-# event and cannot raise the token's permissions. The secret is passed by name,
+# event and cannot raise the token's permissions (GitHub refuses to start the
+# run when the caller gives less than a job asks for). The secret is passed by name,
 # since `secrets: inherit` is documented for organizations only.
 #
 #   name: lgtm
@@ -66,8 +65,6 @@ jobs:
   # pull request, and a command cancelling it would fail the checks a merge waits for.
   unlabel:
     if: github.event_name == 'pull_request'
-    # The caller must grant these: a called workflow cannot raise them, and
-    # GitHub refuses to start the run when the caller gives less.
     permissions:
       contents: read
       checks: read
@@ -100,7 +97,8 @@ jobs:
 
   # Every comment that mentions a command starts this job; only one that has a
   # command on a line of its own goes on to `command`, whose concurrency group
-  # would otherwise let any such comment cancel a merge that waits for checks.
+  # (on that job, not the workflow) would otherwise let any such comment cancel
+  # a merge that waits for checks.
   parse:
     if: >-
       github.event_name == 'issue_comment' &&
@@ -134,8 +132,6 @@ jobs:
   command:
     needs: parse
     if: needs.parse.outputs.cmds != ''
-    # At the job, not the workflow: every comment starts this workflow, and only
-    # a command may cancel a run that is waiting.
     concurrency:
       group: lgtm-${{ github.event.issue.number }}
       cancel-in-progress: true
@@ -205,7 +201,7 @@ jobs:
             fi
             gh api "repos/$GH_REPO/issues/$PR/labels" -f "labels[]=$label" >/dev/null
             if [ "$label" = lgtm ]; then
-              gh api "repos/$GH_REPO/pulls/$PR/reviews" -f event=APPROVE -f body="LGTM from $COMMENTER (/lgtm)" >/dev/null ||
+              gh api "repos/$GH_REPO/pulls/$PR/reviews" -f event=APPROVE >/dev/null ||
                 echo "::warning::could not approve the pull request as github-actions"
               # The commenter has reviewed: drop their pending review request
               # (CODEOWNERS asks for one), which the bot's approval does not clear.
@@ -283,7 +279,6 @@ jobs:
           gh pr merge "$PR" --merge --match-head-commit "$SHA"
           echo "✅ merged $SHA"
 
-      # 👀 becomes 👍 or 😕, so that the comment itself shows how it went.
       - name: Report the result
         if: success() && steps.wait.outputs.eyes != ''
         env:
